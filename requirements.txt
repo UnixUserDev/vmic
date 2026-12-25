@@ -1,0 +1,6 @@
+soundcard==0.4.6
+pycaw
+comtypes
+psutil
+numpy
+pyinstaller
