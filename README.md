@@ -2,6 +2,16 @@
 
 Make your own virtual microphone / speaker devices on Windows and wire audio in, out, over the network, or as a loopback.
 
+> **AI-built:** vmic is written and maintained by an AI agent (SubQ Savant 1.5 in OpenCode) for [UnixUserDev](https://github.com/UnixUserDev).
+> Issues are welcome and **will be fixed or replied to** — open one at [UnixUserDev/vmic/issues](https://github.com/UnixUserDev/vmic/issues).
+
+## Issues and support
+
+- Every issue gets an answer: either a fix (commit / updated release) or a reply explaining what is going on.
+- New issues get an automatic acknowledgement from GitHub Actions, and an automated issue-triage run on the maintainer's PC checks open issues and handles them.
+- Helpful details to include: Windows version, output of `vmic check` and `vmic list`, the exact command you ran, and what you expected to hear/see.
+- Release downloads: [v1.0.0](https://github.com/UnixUserDev/vmic/releases/tag/v1.0.0) (`vmic-setup-1.0.0.exe` installer, `vmic.exe` standalone).
+
 Each virtual device is one microphone endpoint plus one speaker endpoint, with names you choose, created as an additional instance of the signed **VB-Audio Virtual Cable** driver.
 
 ## Requirements

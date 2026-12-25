@@ -1,0 +1,28 @@
+name: issue-ack
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  ack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Acknowledge new issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = [
+              "Thanks for opening this issue!",
+              "",
+              "vmic is AI-built, and every issue here will be either fixed or replied to. An automatic triage will pick this up; if you can, add your Windows version, the output of 'vmic check' and 'vmic list', and the exact command you ran."
+            ].join("\n");
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
