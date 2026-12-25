@@ -15,6 +15,7 @@ Examples:
   vmic remove "Space Audio"
   vmic loopback --device "Space Audio"             # default speaker loopback -> that virtual mic
   vmic tone --device "Space Audio" --freq 440 --seconds 2
+  vmic test [--device NAME] [--network]              # end-to-end self-test of the virtual mic
   vmic send --to 192.168.1.50:5055 --source loopback   # stream default speaker audio
   vmic receive --port 5055 --device "Space Audio"      # play the stream into the device's speaker side
 
@@ -52,7 +53,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SR = 48000
 BLOCK = 960          # 20 ms at 48 kHz
 CH = 2
@@ -165,6 +166,12 @@ def read_endpoints():
             iface = _reg_get(props, PKEY_DEVICE_INTERFACE) or ""
             assoc = _reg_get(props, PKEY_DEVICE_ASSOC) or ""
             instance = assoc.split(".", 1)[1] if isinstance(assoc, str) and assoc.startswith("{1}.") else (assoc or "")
+            samplerate = None
+            fmt = _reg_get(props, "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0")
+            if isinstance(fmt, (bytes, bytearray)) and len(fmt) >= 16:
+                sr = int.from_bytes(fmt[12:16], "little")
+                if 8000 <= sr <= 192000:
+                    samplerate = sr
             eps.append({
                 "flow": flow,
                 "guid": guid,
@@ -173,6 +180,7 @@ def read_endpoints():
                 "interface": str(iface),
                 "instance": str(instance),
                 "state": state,
+                "samplerate": samplerate,
                 "display": f"{desc} ({iface})" if iface else str(desc),
             })
     return eps
@@ -1026,17 +1034,15 @@ def cmd_loopback(args) -> int:
     return _run_local_feeder(src_mic, target, mic_mic, args.mic_gain, args.gain, args.seconds, args.quiet)
 
 
-def cmd_tone(args) -> int:
-    target, label = resolve_target_speaker(args.device)
-    print(f"[vmic] tone {args.freq} Hz amplitude {args.amplitude} for {args.seconds}s -> {label}", flush=True)
-    total = int(SR * args.seconds)
+def _play_tone_into(speaker, freq: float = 440.0, amplitude: float = 0.25, seconds: float = 1.0) -> None:
+    total = int(SR * seconds)
     sent = 0
     phase = 0
-    with SpeakerSink(target) as sink:
+    with SpeakerSink(speaker) as sink:
         while sent < total:
             n = min(BLOCK, total - sent)
             t = np.arange(phase, phase + n) / SR
-            wave = (args.amplitude * np.sin(2 * np.pi * args.freq * t)).astype(np.float32)
+            wave = (amplitude * np.sin(2 * np.pi * freq * t)).astype(np.float32)
             sink.write(np.stack([wave, wave], axis=1))
             phase += n
             sent += n
@@ -1047,8 +1053,235 @@ def cmd_tone(args) -> int:
         while sink.backlog > 0 and time.monotonic() < deadline:
             sink.pump()
             time.sleep(0.001)
+
+
+def cmd_tone(args) -> int:
+    target, label = resolve_target_speaker(args.device)
+    print(f"[vmic] tone {args.freq} Hz amplitude {args.amplitude} for {args.seconds}s -> {label}", flush=True)
+    _play_tone_into(target, args.freq, args.amplitude, args.seconds)
     print("[vmic] tone done", flush=True)
     return 0
+
+
+def _analyze_capture(data, rate: int):
+    """Measure dominant frequency, peak, rms and tail rms of a captured tone."""
+    mono = np.asarray(data, dtype=np.float64).mean(axis=1)
+    frame = max(1, int(rate * 0.01))
+    nframes = len(mono) // frame
+    if nframes == 0:
+        return None
+    env = np.sqrt((mono[: nframes * frame].reshape(nframes, frame) ** 2).mean(axis=1))
+    active = np.where(env > 0.01)[0]
+    if len(active) == 0:
+        return None
+    start = int(active[0]) * frame
+    end = int(active[-1] + 1) * frame
+    seg = mono[start:end]
+    seg1 = seg[: min(len(seg), int(rate * 1.5))]
+    if len(seg1) < 64:
+        return None
+    win = np.hanning(len(seg1))
+    spec = np.abs(np.fft.rfft(seg1 * win))
+    freqs = np.fft.rfftfreq(len(seg1), 1.0 / rate)
+    spec[0] = 0.0
+    k = int(np.argmax(spec))
+    if 0 < k < len(spec) - 1:
+        a, b, c = np.log(spec[k - 1] + 1e-12), np.log(spec[k] + 1e-12), np.log(spec[k + 1] + 1e-12)
+        delta = 0.5 * (a - c) / (a - 2 * b + c)
+    else:
+        delta = 0.0
+    freq = float((k + delta) * (freqs[1] - freqs[0]))
+    tail_start = min(len(mono), end + int(rate * 0.25))
+    tail = mono[tail_start:]
+    return {
+        "freq": freq,
+        "peak": float(np.abs(seg1).max()),
+        "rms": float(np.sqrt((seg1 ** 2).mean())),
+        "tail_rms": float(np.sqrt((tail ** 2).mean())) if len(tail) else 0.0,
+        "start": start / rate,
+        "end": end / rate,
+    }
+
+
+def _judge_capture(res, expected_freq: float):
+    if res is None:
+        return False, "no audio captured"
+    ok = (
+        abs(res["freq"] - expected_freq) <= 5.0
+        and 0.18 <= res["peak"] <= 0.32
+        and 0.13 <= res["rms"] <= 0.21
+        and res["tail_rms"] <= 0.01
+    )
+    text = (f"{res['freq']:.2f} Hz (expect {expected_freq:.0f}), peak {res['peak']:.3f}, "
+            f"rms {res['rms']:.4f}, tail {res['tail_rms']:.5f}")
+    return ok, text
+
+
+def _record_while(capture_mic, rate: int, rec_seconds: float, play_fn):
+    errors = []
+
+    def runner():
+        try:
+            play_fn()
+        except Exception as exc:
+            errors.append(exc)
+
+    chunks = []
+    th = threading.Thread(target=runner, daemon=True)
+    with capture_mic.recorder(samplerate=rate, channels=CH, blocksize=BLOCK) as rec:
+        th.start()
+        for _ in range(int(rate * rec_seconds / BLOCK)):
+            chunks.append(rec.record(BLOCK))
+    th.join(timeout=10)
+    if errors:
+        print(f"[vmic test] playback error: {errors[0]!r}", flush=True)
+    return np.vstack(chunks)
+
+
+def _wait_child_line(proc, needle: str, timeout: float = 10.0):
+    """Read a child's stdout until a line containing needle appears (or it exits)."""
+    q: queue.Queue = queue.Queue()
+
+    def reader():
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        finally:
+            q.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    lines = []
+    while time.monotonic() < deadline:
+        try:
+            line = q.get(timeout=max(0.05, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        if line is None:
+            break
+        lines.append(line.rstrip())
+        if needle in line:
+            return True, lines
+    return False, lines
+
+
+def _kill_proc(proc) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def _test_source(target_speaker):
+    """A silent render endpoint we can play a test tone into for loopback/network tests."""
+    for cand in ("Speakers (Steam Streaming Speakers)", "CABLE Input"):
+        try:
+            s = _match_speaker(cand)
+        except SystemExit:
+            continue
+        if s.id != target_speaker.id:
+            return s
+    return None
+
+
+def _free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def cmd_test(args) -> int:
+    print(f"[vmic test] vmic {VERSION}", flush=True)
+    if not virtual_devices():
+        print("[vmic test] FAIL: no virtual devices; create one first with: vmic create NAME", flush=True)
+        return 1
+    dev = resolve_device(args.device)
+    print(f"[vmic test] device: {dev['instance']}  {dev['name']}", flush=True)
+    results = []
+
+    def report(status: str, name: str, detail: str):
+        results.append((status, name, detail))
+        print(f"  [{status}] {name}: {detail}", flush=True)
+
+    if not (dev["mic"] and dev["speaker"] and dev["mic"]["state"] == 1 and dev["speaker"]["state"] == 1):
+        report("FAIL", "endpoints", "capture/render endpoint missing or not active")
+        return 1
+    report("PASS", "endpoints", f"mic={dev['mic']['display']} | speaker={dev['speaker']['display']}")
+
+    capture = sc.get_microphone(id=dev["mic"]["id"])
+    speaker = sc.get_speaker(id=dev["speaker"]["id"])
+    rate = int(dev["mic"].get("samplerate") or 44100)
+
+    # 1) Direct render -> capture round trip
+    data = _record_while(capture, rate, 2.0, lambda: _play_tone_into(speaker, 440.0, 0.25, 1.0))
+    ok, text = _judge_capture(_analyze_capture(data, rate), 440.0)
+    report("PASS" if ok else "FAIL", "tone round-trip (render -> mic)", text)
+
+    source = _test_source(speaker)
+
+    # 2) WASAPI loopback of a silent source -> virtual mic
+    if source is None:
+        report("SKIP", "loopback", "no unused virtual source speaker found (Steam Streaming Speakers / CABLE Input)")
+    else:
+        proc = subprocess.Popen(
+            _self_command(["loopback", "--device", dev["instance"], "--source", source.name, "--seconds", "5", "--quiet"]),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+        )
+        try:
+            ready, lines = _wait_child_line(proc, "target:", timeout=10.0)
+            if not ready:
+                report("FAIL", f"loopback from {source.name}", "loopback feeder did not start: " + " | ".join(lines))
+            else:
+                data = _record_while(capture, rate, 2.5, lambda: _play_tone_into(source, 660.0, 0.25, 1.2))
+                ok, text = _judge_capture(_analyze_capture(data, rate), 660.0)
+                report("PASS" if ok else "FAIL", f"loopback from {source.name}", text)
+        finally:
+            _kill_proc(proc)
+
+    # 3) TCP send/receive over localhost -> virtual mic
+    if not args.network:
+        report("SKIP", "network", "use --network to include a localhost TCP send/receive test")
+    elif source is None:
+        report("SKIP", "network", "no unused virtual source speaker found")
+    else:
+        port = _free_port()
+        rx = tx = None
+        try:
+            rx = subprocess.Popen(
+                _self_command(["receive", "--bind", "127.0.0.1", "--port", str(port), "--device", dev["instance"], "--quiet"]),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+            )
+            ready, lines = _wait_child_line(rx, "listening on", timeout=10.0)
+            if not ready:
+                report("FAIL", "network", "receiver did not start: " + " | ".join(lines))
+            else:
+                tx = subprocess.Popen(
+                    _self_command(["send", "--to", f"127.0.0.1:{port}", "--source", source.name, "--seconds", "5", "--quiet"]),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                )
+                ready, lines = _wait_child_line(tx, "streaming to", timeout=10.0)
+                if not ready:
+                    report("FAIL", "network", "sender did not connect: " + " | ".join(lines))
+                else:
+                    data = _record_while(capture, rate, 2.5, lambda: _play_tone_into(source, 880.0, 0.25, 1.2))
+                    ok, text = _judge_capture(_analyze_capture(data, rate), 880.0)
+                    report("PASS" if ok else "FAIL", "network send/receive (127.0.0.1)", text)
+        finally:
+            _kill_proc(tx)
+            _kill_proc(rx)
+
+    passed = sum(1 for s, _, _ in results if s == "PASS")
+    failed = sum(1 for s, _, _ in results if s == "FAIL")
+    skipped = sum(1 for s, _, _ in results if s == "SKIP")
+    print(f"[vmic test] {passed} passed, {failed} failed, {skipped} skipped", flush=True)
+    return 0 if failed == 0 else 1
 
 
 def _parse_hostport(text: str):
@@ -1260,6 +1493,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--amplitude", type=float, default=0.25)
     p.add_argument("--seconds", type=float, default=1.0)
     p.set_defaults(func=cmd_tone)
+
+    p = sub.add_parser("test", help="end-to-end self-test: device endpoints, 440 Hz tone round-trip, loopback, optional network")
+    p.add_argument("--device", help="virtual device to test (default: Loopback device if present, else the only non-original one)")
+    p.add_argument("--network", action="store_true", help="also test TCP send/receive over 127.0.0.1")
+    p.set_defaults(func=cmd_test)
 
     p = sub.add_parser("send", help="stream audio over TCP to 'vmic receive' on another machine")
     p.add_argument("--to", required=True, help="HOST:PORT")

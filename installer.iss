@@ -4,7 +4,7 @@
 ; Needs dist\vmic.exe (see build.ps1).
 
 #define MyAppName "vmic"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "OC-Lab"
 #define MyAppExeName "vmic.exe"
 
@@ -14,7 +14,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion=1.1.0.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=vmic installer
 VersionInfoProductName={#MyAppName}
@@ -40,24 +40,35 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "dist\vmic.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 
-[Registry]
-; Put the installed vmic.exe first in the per-user PATH so it wins over any older vmic.cmd.
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{app};{olddata}"; Check: NeedsAddPath('{app}')
-
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "check"; Description: "Run 'vmic check' to verify the installation"; Flags: postinstall shellexec nowait skipifsilent
 
 [Code]
-function NeedsAddPath(Param: string): Boolean;
+procedure AddToUserPath();
 var
-  OrigPath: string;
+  OrigPath, NewPath: string;
 begin
   if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+    OrigPath := '';
+  if Pos(';' + Uppercase(ExpandConstant('{app}')) + ';', ';' + Uppercase(OrigPath) + ';') > 0 then
   begin
-    Result := True;
+    Log('User PATH already contains ' + ExpandConstant('{app}'));
     exit;
   end;
-  Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+  if OrigPath <> '' then
+    NewPath := ExpandConstant('{app}') + ';' + OrigPath
+  else
+    NewPath := ExpandConstant('{app}');
+  if RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath) then
+    Log('Added to user PATH: ' + ExpandConstant('{app}'))
+  else
+    Log('ERROR: could not write user PATH');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    AddToUserPath();
 end;
 
 procedure RemoveFromUserPath();

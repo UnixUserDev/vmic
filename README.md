@@ -10,7 +10,7 @@ Make your own virtual microphone / speaker devices on Windows and wire audio in,
 - Every issue gets an answer: either a fix (commit / updated release) or a reply explaining what is going on.
 - New issues get an automatic acknowledgement from GitHub Actions, and an automated issue-triage run on the maintainer's PC checks open issues and handles them.
 - Helpful details to include: Windows version, output of `vmic check` and `vmic list`, the exact command you ran, and what you expected to hear/see.
-- Release downloads: [v1.0.0](https://github.com/UnixUserDev/vmic/releases/tag/v1.0.0) (`vmic-setup-1.0.0.exe` installer, `vmic.exe` standalone).
+- Release downloads: [latest release](https://github.com/UnixUserDev/vmic/releases/latest) (`vmic-setup-x.y.z.exe` installer, `vmic.exe` standalone).
 
 Each virtual device is one microphone endpoint plus one speaker endpoint, with names you choose, created as an additional instance of the signed **VB-Audio Virtual Cable** driver.
 
@@ -22,7 +22,7 @@ Each virtual device is one microphone endpoint plus one speaker endpoint, with n
 
 ## Install
 
-Download `vmic-setup-1.0.0.exe` and run it. It installs `vmic.exe` to `%LOCALAPPDATA%\Programs\vmic` and adds that folder to your user PATH.
+Download `vmic-setup-1.1.0.exe` (from Releases) and run it. It installs `vmic.exe` to `%LOCALAPPDATA%\Programs\vmic` and adds that folder to your user PATH.
 
 Uninstall via Settings > Apps > Installed apps > vmic (removes the PATH entry too).
 
@@ -30,6 +30,7 @@ Uninstall via Settings > Apps > Installed apps > vmic (removes the PATH entry to
 
 ```powershell
 vmic check                                         # prerequisites, state file, defaults, devices
+vmic test                                          # self-test: endpoints, 440 Hz tone round-trip, loopback (add --network for TCP)
 vmic list                                          # virtual devices and their mic/speaker endpoints
 vmic create "Space Audio"                        # mic "Space Audio", speaker "Space Audio Feed", device "Space Audio"
 vmic create "Loopback Mic" --mic-name "Loopback Mic" --speaker-name "Loopback Mic Feed" --device-name "Loopback Audio"
@@ -63,7 +64,7 @@ python -m pip install -r requirements.txt
 .\build.ps1
 ```
 
-`build.ps1` runs PyInstaller (`dist\vmic.exe`, onefile console exe) and Inno Setup (`dist\vmic-setup-1.0.0.exe`).
+`build.ps1` runs PyInstaller (`dist\vmic.exe`, onefile console exe) and Inno Setup (`dist\vmic-setup-1.1.0.exe`).
 
 ## Known notes
 
